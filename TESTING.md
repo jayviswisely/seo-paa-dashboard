@@ -326,7 +326,7 @@ Test Results:
 ✅ Chart rendering - PASSED
 ✅ Export functionality - PASSED
 ⚠️  Supabase integration - NEEDS_SETUP
-❌ Apify scraping - API_KEY_NEEDED
+✅ Apify scraping - PASSED
 
 Notes:
 - Response time ~8s per keyword
