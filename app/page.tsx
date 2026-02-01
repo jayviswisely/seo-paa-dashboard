@@ -1,8 +1,9 @@
 'use client';
 
-import { useState } from 'react';
-import { Search, Download, TrendingUp, BarChart3, Loader2 } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Search, Download, TrendingUp, BarChart3, Loader2, Trash2, RefreshCw } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
+import { supabase } from '@/lib/supabase';
 
 interface Question {
   question: string;
@@ -15,11 +16,13 @@ interface Question {
 }
 
 interface AnalysisResult {
+  id?: number;
   keyword: string;
   totalQuestions: number;
   questions: Question[];
   timestamp: string;
   method?: string;
+  created_at?: string;
 }
 
 const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884D8', '#82CA9D'];
@@ -51,8 +54,64 @@ function detectQuestionType(question: string): string {
 export default function Home() {
   const [keyword, setKeyword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(true);
   const [results, setResults] = useState<AnalysisResult | null>(null);
   const [history, setHistory] = useState<AnalysisResult[]>([]);
+  const [supabaseConfigured, setSupabaseConfigured] = useState(false);
+
+  // Check if Supabase is configured
+  useEffect(() => {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    setSupabaseConfigured(!!(supabaseUrl && supabaseKey));
+  }, []);
+
+  // Load history from Supabase on mount
+  useEffect(() => {
+    loadHistory();
+  }, []);
+
+  const loadHistory = async () => {
+    if (!supabaseConfigured) {
+      console.log('⚠️ Supabase not configured - history disabled');
+      setLoadingHistory(false);
+      return;
+    }
+
+    setLoadingHistory(true);
+    try {
+      const { data, error } = await supabase
+        .from('paa_analyses')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+      if (error) {
+        console.error('Error loading history from Supabase:', error);
+        return;
+      }
+
+      if (data) {
+        // Transform Supabase data to match our interface
+        const transformedHistory = data.map(item => ({
+          id: item.id,
+          keyword: item.keyword,
+          totalQuestions: item.total_questions,
+          questions: item.questions,
+          timestamp: item.created_at,
+          created_at: item.created_at,
+          method: 'supabase'
+        }));
+        
+        setHistory(transformedHistory);
+        console.log(`✅ Loaded ${transformedHistory.length} items from Supabase`);
+      }
+    } catch (error) {
+      console.error('Error loading history:', error);
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
 
   const handleAnalyze = async () => {
     if (!keyword.trim()) return;
@@ -73,12 +132,45 @@ export default function Home() {
       }
       
       setResults(data);
-      setHistory(prev => [data, ...prev.slice(0, 9)]);
+      
+      // Save to Supabase
+      if (supabaseConfigured) {
+        await saveToSupabase(data);
+      } else {
+        console.log('⚠️ Supabase not configured - results not saved');
+      }
+      
     } catch (error) {
       console.error('Error analyzing keyword:', error);
       alert('分析關鍵字失敗。請檢查您的API密鑰後重試。');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const saveToSupabase = async (analysisData: AnalysisResult) => {
+    try {
+      const { data, error } = await supabase
+        .from('paa_analyses')
+        .insert([{
+          keyword: analysisData.keyword,
+          total_questions: analysisData.totalQuestions,
+          questions: analysisData.questions
+        }])
+        .select();
+
+      if (error) {
+        console.error('Error saving to Supabase:', error);
+        return;
+      }
+
+      if (data && data.length > 0) {
+        console.log('💾 Saved to Supabase:', data[0]);
+        // Reload history to include the new item
+        await loadHistory();
+      }
+    } catch (error) {
+      console.error('Error saving to Supabase:', error);
     }
   };
 
@@ -92,6 +184,56 @@ export default function Home() {
     link.href = url;
     link.download = `paa-analysis-${results.keyword}-${Date.now()}.json`;
     link.click();
+  };
+
+  const clearHistory = async () => {
+    if (!confirm('確定要清除所有歷史記錄嗎？此操作無法復原。')) return;
+
+    if (!supabaseConfigured) {
+      alert('Supabase 未配置');
+      return;
+    }
+
+    try {
+      const { error } = await supabase
+        .from('paa_analyses')
+        .delete()
+        .neq('id', 0); // Delete all rows
+
+      if (error) {
+        console.error('Error clearing history:', error);
+        alert('清除歷史記錄失敗');
+        return;
+      }
+
+      setHistory([]);
+      console.log('🗑️ All history cleared from Supabase');
+    } catch (error) {
+      console.error('Error clearing history:', error);
+      alert('清除歷史記錄失敗');
+    }
+  };
+
+  const deleteHistoryItem = async (id: number) => {
+    if (!supabaseConfigured) return;
+
+    try {
+      const { error } = await supabase
+        .from('paa_analyses')
+        .delete()
+        .eq('id', id);
+
+      if (error) {
+        console.error('Error deleting item:', error);
+        return;
+      }
+
+      // Remove from local state
+      setHistory(prev => prev.filter(item => item.id !== id));
+      console.log(`🗑️ Deleted item ${id} from Supabase`);
+    } catch (error) {
+      console.error('Error deleting item:', error);
+    }
   };
 
   // Prepare chart data - using total character count
@@ -122,11 +264,18 @@ export default function Home() {
             SEO PAA 分析儀表板
           </h1>
           <p className="text-gray-600">使用AI分析Google「其他人也問了以下問題」</p>
-          {results?.method && (
-            <p className="text-sm text-blue-600 mt-2">
-              數據來源: {results.method === 'apify' ? '🔍 Apify真實爬蟲' : '📝 模擬數據'}
-            </p>
-          )}
+          <div className="flex gap-4 mt-2 text-sm">
+            {results?.method && (
+              <p className="text-blue-600">
+                數據來源: {results.method === 'apify' ? '🔍 Apify真實爬蟲' : '📝 模擬數據'}
+              </p>
+            )}
+            {supabaseConfigured ? (
+              <p className="text-green-600">✅ Supabase 已連接</p>
+            ) : (
+              <p className="text-orange-600">⚠️ Supabase 未配置 (歷史記錄功能已停用)</p>
+            )}
+          </div>
         </div>
 
         {/* Search Section */}
@@ -290,27 +439,95 @@ export default function Home() {
         )}
 
         {/* History Section */}
-        {history.length > 0 && (
+        {supabaseConfigured && (
           <div className="mt-8 bg-white rounded-xl shadow-lg p-6">
-            <h3 className="text-2xl font-bold mb-4 text-gray-800">最近分析</h3>
-            <div className="space-y-2">
-              {history.map((item, idx) => (
-                <div
-                  key={idx}
-                  onClick={() => setResults(item)}
-                  className="p-4 border rounded-lg hover:bg-gray-50 cursor-pointer flex justify-between items-center"
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="text-2xl font-bold text-gray-800">
+                歷史記錄 {loadingHistory ? '...' : `(${history.length})`}
+              </h3>
+              <div className="flex gap-2">
+                <button
+                  onClick={loadHistory}
+                  disabled={loadingHistory}
+                  className="flex items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-blue-50 rounded-lg transition disabled:opacity-50"
                 >
-                  <div>
-                    <p className="font-semibold text-gray-800">{item.keyword}</p>
-                    <p className="text-sm text-gray-600">
-                      {item.totalQuestions} 個問題 • {new Date(item.timestamp).toLocaleString('zh-TW')}
-                      {item.method && <span className="ml-2 text-blue-600">({item.method === 'apify' ? 'Apify' : '模擬'})</span>}
-                    </p>
-                  </div>
-                  <button className="text-blue-600 hover:text-blue-800">查看</button>
-                </div>
-              ))}
+                  <RefreshCw size={16} className={loadingHistory ? 'animate-spin' : ''} />
+                  重新整理
+                </button>
+                {history.length > 0 && (
+                  <button
+                    onClick={clearHistory}
+                    className="flex items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg transition"
+                  >
+                    <Trash2 size={16} />
+                    清除全部
+                  </button>
+                )}
+              </div>
             </div>
+
+            {loadingHistory ? (
+              <div className="text-center py-8 text-gray-500">
+                <Loader2 className="animate-spin mx-auto mb-2" size={32} />
+                <p>載入歷史記錄中...</p>
+              </div>
+            ) : history.length === 0 ? (
+              <div className="text-center py-8 text-gray-500">
+                <p>尚無歷史記錄</p>
+                <p className="text-sm mt-2">開始分析關鍵字以建立歷史記錄</p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {history.map((item, idx) => (
+                  <div
+                    key={item.id || idx}
+                    className="p-4 border rounded-lg hover:bg-gray-50 transition flex justify-between items-center group"
+                  >
+                    <div 
+                      className="flex-1 cursor-pointer"
+                      onClick={() => setResults(item)}
+                    >
+                      <p className="font-semibold text-gray-800">{item.keyword}</p>
+                      <p className="text-sm text-gray-600">
+                        {item.totalQuestions} 個問題 • {new Date(item.created_at || item.timestamp).toLocaleString('zh-TW')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button 
+                        onClick={() => setResults(item)}
+                        className="text-blue-600 hover:text-blue-800 px-3 py-1"
+                      >
+                        查看
+                      </button>
+                      {item.id && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteHistoryItem(item.id!);
+                          }}
+                          className="text-red-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition p-1"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Supabase Not Configured Warning */}
+        {!supabaseConfigured && (
+          <div className="mt-8 bg-orange-50 border border-orange-200 rounded-xl p-6">
+            <h3 className="text-lg font-bold text-orange-800 mb-2">⚠️ Supabase 未配置</h3>
+            <p className="text-orange-700 mb-2">
+              歷史記錄功能需要 Supabase 設定才能使用。
+            </p>
+            <p className="text-sm text-orange-600">
+              請在 .env.local 中設定 NEXT_PUBLIC_SUPABASE_URL 和 NEXT_PUBLIC_SUPABASE_ANON_KEY
+            </p>
           </div>
         )}
       </div>
