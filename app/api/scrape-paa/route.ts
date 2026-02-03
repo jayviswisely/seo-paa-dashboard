@@ -1,16 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { createClient } from '@supabase/supabase-js';
 
 const genAI = new GoogleGenerativeAI(process.env.NEXT_PUBLIC_GEMINI_API_KEY || '');
 const APIFY_API_KEY = process.env.APIFY_API_KEY || '';
 
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
+);
+
 export async function POST(request: NextRequest) {
   try {
-    const { keyword } = await request.json();
+    const { keyword, userId } = await request.json();
 
     if (!keyword) {
       return NextResponse.json({ error: 'Keyword is required' }, { status: 400 });
     }
+
+    if (!userId) {
+      return NextResponse.json({ error: 'User ID is required. Please log in.' }, { status: 401 });
+    }
+
+    // Check and use credit
+    const { data: creditData, error: creditError } = await supabase.rpc('use_credit', {
+      user_id_param: userId
+    });
+
+    if (creditError || !creditData || creditData.length === 0) {
+      return NextResponse.json({ 
+        error: '無法使用額度',
+        details: 'Database error'
+      }, { status: 500 });
+    }
+
+    const { success, remaining_credits } = creditData[0];
+
+    if (!success) {
+      return NextResponse.json({ 
+        error: '額度不足',
+        details: '您已用完所有分析額度。請聯繫管理員以獲取更多額度。',
+        remainingCredits: 0
+      }, { status: 403 });
+    }
+
+    console.log(`✅ Credit used. Remaining: ${remaining_credits}`);
 
     // Step 1: Scrape PAA questions (Apify if available, fallback to mock)
     let paaQuestions: string[] = [];
@@ -32,50 +66,70 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ 
         keyword,
         questions: [],
-        message: 'No PAA questions found for this keyword'
+        message: 'No PAA questions found for this keyword',
+        remainingCredits: remaining_credits
       });
     }
 
-    // Step 2: Generate AI answers - OPTIMIZED to use only 1 API call per question
-    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+    // Step 2: Generate DUAL AI answers for each question
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash-lite' });
     
     const answeredQuestions = await Promise.all(
       paaQuestions.map(async (question) => {
         try {
-          // SINGLE API CALL with combined prompt - saves quota!
-          const combinedPrompt = `作為SEO專家，請針對以下問題提供優化的答案："${question}"
+          // FIRST ANSWER: Standard AI-generated answer
+          const initialPrompt = `作為SEO專家，請針對以下問題提供完整的答案："${question}"
 
 要求：
-1. 直接給出答案（結論優先）
-2. 適當使用項目符號或編號列表
-3. 包含具體例子或數據
-4. 段落簡短（2-3句為限）
-5. 使用對話但專業的語氣
-6. 提供可行的見解
-7. 以關鍵要點或下一步行動結尾
+1. 提供準確、有用的資訊
+2. 使用清晰、簡潔的語言
+3. 包含相關細節和例子
+4. 結構合理
+5. 字數控制在150-250字
+
+請用繁體中文提供答案：`;
+
+          const initialResult = await model.generateContent(initialPrompt);
+          const initialAnswer = initialResult.response.text();
+
+          // Small delay to avoid rate limiting
+          await new Promise(resolve => setTimeout(resolve, 500));
+
+          // SECOND ANSWER: Human-like optimized answer
+          const optimizedPrompt = `請將以下AI生成的答案優化成更自然、更像人類寫作的風格：
+
+原始問題：「${question}」
+AI答案：
+${initialAnswer}
+
+優化要求：
+1. 使用更口語化、對話式的語氣（像是在和朋友聊天）
+2. 加入個人語氣詞如「其實」、「不過」、「基本上」等
+3. 使用更生活化的例子和比喻
+4. 保持資訊準確性，但讓文字更有溫度
+5. 適度使用表情符號或語氣詞（但不要過度）
+6. 段落之間要有自然的過渡
+7. 結尾可以加上個人建議或小提醒
 8. 字數控制在150-250字
-9. 優化以適合精選摘要和AI助手
 
-請用繁體中文提供優化答案：`;
+請用繁體中文提供優化後的答案：`;
 
-          const result = await model.generateContent(combinedPrompt);
-          const optimizedAnswer = result.response.text();
+          const optimizedResult = await model.generateContent(optimizedPrompt);
+          const optimizedAnswer = optimizedResult.response.text();
 
-          // Count ALL characters (including Chinese, English, numbers, punctuation, spaces, newlines)
-          const totalChars = optimizedAnswer.length;
+          // Count characters
+          const initialCharCount = initialAnswer.length;
+          const optimizedCharCount = optimizedAnswer.length;
           
-          // Also provide Chinese character count (optional, for reference)
-          const chineseChars = (optimizedAnswer.match(/[\u4e00-\u9fa5]/g) || []).length;
-          
-          console.log(`Question: ${question.substring(0, 30)}... | Total chars: ${totalChars} | Chinese chars: ${chineseChars}`);
+          console.log(`Question: ${question.substring(0, 30)}... | Initial: ${initialCharCount} chars | Optimized: ${optimizedCharCount} chars`);
           
           return {
             question,
-            initialAnswer: optimizedAnswer,
+            initialAnswer,
             optimizedAnswer,
-            wordCount: totalChars, // Total character count (all chars)
-            charCount: totalChars, // Same as wordCount
-            chineseCharCount: chineseChars // Pure Chinese characters only
+            initialCharCount,
+            optimizedCharCount,
+            wordCount: optimizedCharCount // For backward compatibility
           };
         } catch (error) {
           console.error(`Error processing question: ${question}`, error);
@@ -84,21 +138,40 @@ export async function POST(request: NextRequest) {
             initialAnswer: '生成答案時發生錯誤 - API配額可能已超過限制',
             optimizedAnswer: '生成答案時發生錯誤 - API配額可能已超過限制',
             error: true,
-            wordCount: 0,
-            charCount: 0,
-            chineseCharCount: 0
+            initialCharCount: 0,
+            optimizedCharCount: 0,
+            wordCount: 0
           };
         }
       })
     );
 
-    return NextResponse.json({
+    const response = {
       keyword,
       totalQuestions: paaQuestions.length,
       questions: answeredQuestions,
       method: APIFY_API_KEY ? 'apify' : 'mock',
-      timestamp: new Date().toISOString()
-    });
+      timestamp: new Date().toISOString(),
+      remainingCredits: remaining_credits
+    };
+
+    // Save to database
+    try {
+      await supabase
+        .from('paa_analyses')
+        .insert([{
+          user_id: userId,
+          keyword: keyword,
+          total_questions: paaQuestions.length,
+          questions: answeredQuestions
+        }]);
+      console.log('💾 Saved analysis to database');
+    } catch (dbError) {
+      console.error('Error saving to database:', dbError);
+      // Continue even if save fails
+    }
+
+    return NextResponse.json(response);
 
   } catch (error) {
     console.error('Error in scrape-paa API:', error);
